@@ -6,6 +6,11 @@
 !/README.md
 !/build-bundle.bat
 !/build-bundle.ps1
+!/make-update.bat
+!/make-update.ps1
 !/files/
+!/updater/
+!/tools/
+# cache\ (MinGit download) stays ignored through /*
 __pycache__/
 *.pyc

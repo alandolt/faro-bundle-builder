@@ -1,4 +1,6 @@
 # cmd and Windows PowerShell 5.1 need Windows line endings
 *.bat text eol=crlf
+*.cmd text eol=crlf
+*.sfx binary
 *.ps1 text eol=crlf
 *.py  text eol=lf

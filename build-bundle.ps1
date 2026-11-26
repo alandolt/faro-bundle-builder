@@ -506,6 +506,11 @@ Start
   PowerShell with the bundle's paths:  . .\env.ps1   then   python my_script.py
   Check the bundle:            python\python.exe scripts\check_bundle.py
 
+Update without internet
+  Double-click the faro-update-*.exe you received (close napari first). It
+  updates faro\ and $LabDir\ and keeps your own files and changes. Undo:
+  update-backups\<date>\undo.bat. History: update-history.txt.
+
 Update / rebuild (online)
   double-click builder\build-bundle.bat (the last choices are the defaults).
   It runs git pull in faro\ and $LabDir\ (a clone with local changes or local
