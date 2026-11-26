@@ -4,8 +4,14 @@
 #   double-click make-update.bat            asks for everything (Enter = default)
 #   or: powershell -ExecutionPolicy Bypass -File make-update.ps1 -Lab aoki -Yes
 #
-# What is shipped: the code of faro and of a lab package (faro-aoki, ...), one
-# commit each, without history (faro ~4 MB). Taken from
+# Full update (-Full): also Python and all packages, i.e. the whole builder
+# bundle -Bundle (CPU or GPU as it was built), without the big models (they
+# stay on the PC; -Models includes them). 1-3 GB. On the PC the new bundle is
+# put next to the old one, local work is taken over, then the folders are
+# swapped (the old one is kept; undo.bat swaps back). See updater\update.ps1.
+#
+# Code update (default): the code of faro and of a lab package (faro-aoki, ...),
+# one commit each, without history (faro ~4 MB). Taken from
 #   - GitHub (default): a branch, tag or commit of each repository
 #     (-Lab aoki|pertzlab|<git URL>, -FaroRef, -LabRef; default main), or
 #   - a local bundle folder (-Bundle): the commits checked out in its clones
@@ -19,10 +25,13 @@
 # The .exe also contains MinGit (git for the update, installed in the bundle's
 # bin\git; ~22 MB): needed for the first update of a PC. -NoGit leaves it out.
 #
-# The last choices are the defaults next time (cache\make-update-last.json).
+# The last choices are the defaults of the questions next time
+# (cache\make-update-last.json); -Yes ignores them (parameters + built-in defaults).
 # Needs: git on PATH, 7-Zip; internet for GitHub and the MinGit download
 # (both kept in cache\).
 param(
+    [switch]$Full,                              # full update: Python, all packages and the code of -Bundle
+    [switch]$Models,                            # full update: with the models (default: taken from the PC)
     [string]$Lab = "",                          # aoki | pertzlab | <git URL of another lab package>
     [string]$FaroRef = "",                      # branch, tag or commit of faro (default main)
     [string]$LabRef = "",                       # branch, tag or commit of the lab package (default main)
@@ -33,7 +42,7 @@ param(
     [switch]$NoGit,                             # without MinGit
     [string]$GitZip = "",                       # this MinGit zip instead of the newest
     [string]$FaroUrl = "https://github.com/alandolt/faro.git",
-    [switch]$Yes                                # no questions: defaults + parameters
+    [switch]$Yes                                # no questions: parameters + built-in defaults
 )
 trap {
     Write-Host "`nERROR: $_" -ForegroundColor Red
@@ -83,11 +92,20 @@ if (-not $sevenZip) { throw "7-Zip not found (https://www.7-zip.org)" }
 $sfx = "$PSScriptRoot\tools\7zSD-user.sfx"
 if (-not (Test-Path $sfx)) { throw "$sfx missing (see tools\README.md)" }
 New-Item -ItemType Directory -Force $Cache | Out-Null
+# The last choices are the defaults of the questions. Not with -Yes: then
+# only the parameters and the built-in defaults count (a script gets the same
+# update every time, e.g. never a full one or one without git by accident).
 $last = $null
-if (Test-Path $LastFile) { try { $last = Get-Content $LastFile -Raw | ConvertFrom-Json } catch { } }
+if (-not $Yes -and (Test-Path $LastFile)) { try { $last = Get-Content $LastFile -Raw | ConvertFrom-Json } catch { } }
 
-# ---------------------------------------------------------------- 1. where the code comes from
-$Source = if ($Bundle) { "bundle" } elseif ($Lab) { "github" } else {
+# ---------------------------------------------------------------- 1. kind, where the code comes from
+if (-not $PSBoundParameters.ContainsKey("Full") -and -not $Lab) {
+    $def = if ($last -and $last.Kind) { $last.Kind } else { "code" }
+    $Full = (AskChoice "Kind of update:" @("code", "full") `
+        @("code: faro + the lab package (a few MB)",
+          "full: Python, all packages (CPU / GPU) and the code, from a bundle built here (1-3 GB)") $def) -eq "full"
+}
+$Source = if ($Full -or $Bundle) { "bundle" } elseif ($Lab) { "github" } else {
     $def = if ($last -and $last.Source) { $last.Source } else { "github" }
     AskChoice "Code to ship:" @("github", "bundle") `
         @("from GitHub: faro + a lab package, a branch / tag / commit of each",
@@ -108,6 +126,16 @@ if ($Source -eq "bundle") {
     $cfg = Get-Content "$Bundle\bundle-config.json" -Raw | ConvertFrom-Json
     $LabUrl = $cfg.LabUrl
     $LabKey = if ($cfg.Lab -match '://|^git@') { Get-LabDir $LabUrl } else { $cfg.Lab }
+    if ($Full) {
+        if (-not (Test-Path "$Bundle\python\python.exe")) { throw "$Bundle has no python\ (not a complete bundle)" }
+        Write-Host ("`nBundle: torch {0}, pymmcore {1}, plugins: {2}" -f $(if ($cfg.Torch) { $cfg.Torch } else { "-" }), $cfg.MMApi, (@($cfg.Plugins) -join ", "))
+        if (-not $PSBoundParameters.ContainsKey("Models")) {
+            $def = if ($last -and $last.Models) { $last.Models } else { "skip" }
+            $Models = (AskChoice "Models (cellpose, convpaint weights; ~1.7 GB):" @("skip", "include") `
+                @("leave out: the PC's bundle keeps its own (default)",
+                  "include: the PC's bundle does not have them (e.g. a plugin added)") $def) -eq "include"
+        }
+    }
 } else {
     if (-not $Lab) {
         $def = if ($last -and $last.Lab) { $last.Lab } else { "aoki" }
@@ -206,8 +234,10 @@ if (-not $Out) {
     $Out = Ask "`nOutput folder" $def
 }
 
-$exeName = "faro-update-$Name-$Date.exe"
+$Torch = if ($Full -and $cfg.Torch) { $cfg.Torch } else { "notorch" }
+$exeName = if ($Full) { "faro-full-update-$Name-$Torch-$Date.exe" } else { "faro-update-$Name-$Date.exe" }
 Write-Host ""
+Write-Host "Kind        : $(if ($Full) { "full (Python, packages, code; models $(if ($Models) { 'included' } else { 'left out' }))" } else { 'code' })"
 Write-Host "Code from   : $(if ($Source -eq 'bundle') { $Bundle } else { 'GitHub' })"
 foreach ($r in $repos) { Write-Host ("  {0,-14} {1}  ({2}, {3})" -f $r.Dir, $r.Short, $r.Branch, $r.Date) }
 Write-Host "Target      : $Target"
@@ -217,10 +247,13 @@ if (-not $Yes) {
     $a = Read-Host "`nBuild? [Y/n]"
     if ($a -and $a -notmatch '^[yYjJ]') { Write-Host "Cancelled."; return }
 }
-[IO.File]::WriteAllText($LastFile, ([ordered]@{
-    Source = $Source; Bundle = $Bundle; Lab = $Lab; LabUrl = $LabUrl; FaroRef = $FaroRef; LabRef = $LabRef
-    Target = $Target; Git = $(if ($NoGit) { "skip" } else { "include" }); Out = $Out
-} | ConvertTo-Json), $NoBom)
+if (-not $Yes) {   # the answers of the questions only
+    [IO.File]::WriteAllText($LastFile, ([ordered]@{
+        Kind = $(if ($Full) { "full" } else { "code" }); Models = $(if ($Models) { "include" } else { "skip" })
+        Source = $Source; Bundle = $Bundle; Lab = $Lab; LabUrl = $LabUrl; FaroRef = $FaroRef; LabRef = $LabRef
+        Target = $Target; Git = $(if ($NoGit) { "skip" } else { "include" }); Out = $Out
+    } | ConvertTo-Json), $NoBom)
+}
 
 # ---------------------------------------------------------------- payload
 $stage = Join-Path $env:TEMP "faro-update-build-$(Get-Date -Format yyyyMMddHHmmss)"
@@ -280,10 +313,16 @@ try {
         Write-Host "MinGit: $gitVersion"
     }
 
-    [IO.File]::WriteAllText("$payload\manifest.json", ([ordered]@{
-        Format = 1; Date = $Date; Name = $Name; Target = $Target
+    $manifest = [ordered]@{
+        Format = 1; Kind = $(if ($Full) { "full" } else { "code" }); Date = $Date; Name = $Name; Target = $Target
         LabUrl = $LabUrl; LabDir = $LabDir; Git = $gitVersion; Repos = $repos
-    } | ConvertTo-Json -Depth 5), $NoBom)
+    }
+    if ($Full) {
+        $manifest.BundleDir = "b"
+        $manifest.Models = [bool]$Models
+        $manifest.Variant = [ordered]@{ Torch = $cfg.Torch; MMApi = $cfg.MMApi; Plugins = @($cfg.Plugins) }
+    }
+    [IO.File]::WriteAllText("$payload\manifest.json", ($manifest | ConvertTo-Json -Depth 5), $NoBom)
 
     # The SFX module deletes its temp folder afterwards: no read-only files
     Get-ChildItem $payload -Recurse -File | ForEach-Object { $_.IsReadOnly = $false }
@@ -291,6 +330,25 @@ try {
     # ------------------------------------------------------------ .exe
     Push-Location $payload
     try { & $sevenZip a -t7z -mx=7 -bso0 -bsp0 "$stage\payload.7z" *; Check "7-Zip" } finally { Pop-Location }
+    if ($Full) {
+        # The bundle as b\ (short: 7zSD unpacks under %TEMP%, Windows paths are
+        # limited to 260 characters), through a directory link instead of a copy.
+        # Not in it: the clones (the update has their snapshots), what belongs to
+        # the PC's bundle, and the big models (unless -Models).
+        cmd /c mklink /J "$stage\b" "$Bundle" | Out-Null
+        if (-not (Test-Path "$stage\b\python")) { throw "could not link $Bundle" }
+        $ex = @("-x!b\faro", "-x!b\$LabDir", "-x!b\update-backups", "-x!b\update-history.txt",
+                "-x!b\Micro-Manager*", "-x!b\.python-download")
+        if (-not $Models) {
+            foreach ($m in @(Get-ChildItem "$Bundle\models" -Directory -ErrorAction SilentlyContinue)) {
+                if ($m.Name -ne "pyconify") { $ex += "-x!b\models\$($m.Name)" }   # icons: new faro, new icons
+            }
+        }
+        Write-Host "Packing the bundle (a few minutes) ..."
+        Push-Location $stage
+        try { & $sevenZip a -t7z -mx=1 -mmt=on -bso0 -bsp1 "$stage\payload.7z" b @ex; Check "7-Zip (bundle)" }
+        finally { Pop-Location; cmd /c rmdir "$stage\b" }   # removes only the link
+    }
     # 7zSD: unpack to %TEMP%, run update.cmd (through cmd.exe, quoted for paths
     # with spaces), delete the folder when the window is closed
     $config = ";!@Install@!UTF-8!`r`nTitle=`"faro update $Date`"`r`nDirectory=`"`"`r`n" +
@@ -299,12 +357,19 @@ try {
     $exe = Join-Path $Out $exeName
     $fs = [IO.File]::Create($exe)
     try {
-        foreach ($part in @([IO.File]::ReadAllBytes($sfx), $NoBom.GetBytes($config), [IO.File]::ReadAllBytes("$stage\payload.7z"))) {
-            $fs.Write($part, 0, $part.Length)
-        }
+        foreach ($part in @([IO.File]::ReadAllBytes($sfx), $NoBom.GetBytes($config))) { $fs.Write($part, 0, $part.Length) }
+        $arc = [IO.File]::OpenRead("$stage\payload.7z")      # streamed: can be over 2 GB
+        try { $arc.CopyTo($fs) } finally { $arc.Close() }
     } finally { $fs.Close() }
 } finally {
-    Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
+    # The link first (rmdir removes only the link); then the temp folder
+    if (Test-Path "$stage\b") { cmd /c rmdir "$stage\b" }
+    if (-not (Test-Path "$stage\b")) { Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue }
 }
-Write-Host ("`nUpdate: {0} ({1:N1} MB)" -f $exe, ((Get-Item $exe).Length / 1MB))
+$size = (Get-Item $exe).Length
+Write-Host ("`nUpdate: {0} ({1:N1} MB)" -f $exe, ($size / 1MB))
+# Windows does not start an .exe of 4 GB or more ("not a valid application")
+if ($size -ge 4GB) {
+    Write-Warning "4 GB or more: Windows will not start this .exe. Leave the models out, or fewer plugins."
+}
 Write-Host "On the microscope PC: close napari, double-click it, check the folder, Update."

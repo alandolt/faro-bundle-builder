@@ -21,6 +21,9 @@
 #   - a notebook (.ipynb) you changed that the update also changes is not merged:
 #     yours is kept as <name>.local-<date>.ipynb
 #   - every file you changed is copied to update-backups\<date>\ first
+#   - git housekeeping (gc) at the end
+# A full update (manifest Kind "full") also replaces Python and all packages:
+# see "full update" below.
 param(
     [string]$Bundle = "",
     [switch]$Yes,
@@ -66,10 +69,15 @@ $script:GitCfg = @()
 # Runs git in $Dir. Returns Code, Out, Err and Lines (non-empty lines of Out).
 # -OutFile: stdout goes byte for byte into that file (file contents).
 function Invoke-Git([string]$Dir, [string[]]$GitArgs, [switch]$AllowFail, [string]$OutFile = "") {
-    $all = @("-C", $Dir) + $script:GitCfg + $GitArgs
+    Invoke-Program $script:Git (@("-C", $Dir) + $script:GitCfg + $GitArgs) -AllowFail:$AllowFail -OutFile $OutFile `
+        -What "git $($GitArgs -join ' ') in $Dir"
+}
+# Runs a program without a window, output captured (not through a PowerShell
+# pipe: Windows PowerShell 5.1 would change the bytes)
+function Invoke-Program([string]$Exe, [string[]]$ArgList, [switch]$AllowFail, [string]$OutFile = "", [string]$What = "") {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $script:Git
-    $psi.Arguments = (@($all | ForEach-Object { Quote-Arg $_ }) -join ' ')
+    $psi.FileName = $Exe
+    $psi.Arguments = (@($ArgList | ForEach-Object { Quote-Arg $_ }) -join ' ')
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true
@@ -86,7 +94,8 @@ function Invoke-Git([string]$Dir, [string[]]$GitArgs, [switch]$AllowFail, [strin
     $p.WaitForExit()
     $err = $errTask.Result
     if ($p.ExitCode -and -not $AllowFail) {
-        throw "git $($GitArgs -join ' ') failed in $Dir (exit code $($p.ExitCode)):`n$err$out"
+        $name = if ($What) { $What } else { $Exe }
+        throw "$name failed (exit code $($p.ExitCode)):`n$err$out"
     }
     [pscustomobject]@{
         Code = $p.ExitCode; Out = $out; Err = $err
@@ -287,10 +296,13 @@ function Update-Repo([string]$bundle, $r, [string]$backup) {
     $old = Git-Value $dir @("rev-parse", "HEAD")
     $res.OldHead = $old
 
-    # 1. The snapshot's objects into the repository
-    $packDir = Join-Path $dir ".git\objects\pack"
-    foreach ($ext in "pack", "idx") {
-        Copy-Item -LiteralPath (Join-Path $Here "snapshots\$($r.Dir)\$($r.Pack).$ext") -Destination $packDir -Force
+    # 1. The snapshot's objects into the repository (not if it has that file
+    #    tree already: then it has all its files too)
+    if ((Invoke-Git $dir @("cat-file", "-t", $r.Tree) -AllowFail).Out.Trim() -ne "tree") {
+        $packDir = Join-Path $dir ".git\objects\pack"
+        foreach ($ext in "pack", "idx") {
+            Copy-Item -LiteralPath (Join-Path $Here "snapshots\$($r.Dir)\$($r.Pack).$ext") -Destination $packDir -Force
+        }
     }
     if ((Invoke-Git $dir @("cat-file", "-t", $r.Tree) -AllowFail).Out.Trim() -ne "tree") {
         throw "$($r.Dir): the update's files cannot be read (damaged download?)"
@@ -405,6 +417,10 @@ function Update-Repo([string]$bundle, $r, [string]$backup) {
         }
         throw "$($r.Dir): $err`n$($r.Dir) $back."
     }
+    # Housekeeping: each update brings all files again; git gc packs them
+    # together (objects that are still needed stay, refs/faro-update/* too)
+    $gc = Invoke-Git $dir @("gc", "-q") -AllowFail
+    if ($gc.Code) { Log "$($r.Dir): git housekeeping skipped ($("$($gc.Err)".Trim()))" }
     $res.NewHead = $new
     $res.Status = "updated"
     Log "$($r.Dir): updated $($old.Substring(0, 7)) -> $($r.Short) (upstream $($r.Date): $($r.Subject))"
@@ -496,11 +512,198 @@ function Start-Update([string]$bundle) {
     return $backup
 }
 
+# ---------------------------------------------------------------- full update
+# Full update (manifest Kind "full"): the update holds a whole bundle (folder
+# $Manifest.BundleDir: Python, packages, launchers; without faro\, the lab
+# package and the big models). This PC's bundle is not changed before step 5:
+#   1. the new bundle goes next to it (<folder>.new-<date>)
+#   2. faro\ and the lab package are copied from this PC's bundle into it and
+#      updated there like in a code update (your files and changes kept)
+#   3. what only this PC's bundle has is moved over: models, your own folders
+#      and files, Micro-Manager*, update-backups, update-history.txt; the
+#      microscope of a double-click on faro-napari.bat stays the same
+#   4. the new bundle checks itself (scripts\check_bundle.py)
+#   5. the folders are swapped; the old one stays as <folder>.old-<date>
+# An error before 5: what was moved goes back, the new folder is deleted.
+# Undo: update-backups\<date>\undo.bat swaps the folders back.
+
+# Moves a file or folder (a rename on the same drive)
+function Move-Path([string]$from, [string]$to) {
+    New-Item -ItemType Directory -Force (Split-Path $to -Parent) | Out-Null
+    if (Test-Path -LiteralPath $from -PathType Container) {
+        if ([IO.Path]::GetPathRoot($from) -eq [IO.Path]::GetPathRoot($to)) { [IO.Directory]::Move($from, $to); return }
+        robocopy $from $to /E /MOVE /NFL /NDL /NJH /NJS /NP | Out-Null
+        if ($LASTEXITCODE -ge 8) { throw "moving $from to $to failed" }
+    } else { [IO.File]::Move($from, $to) }
+}
+function Get-Variant($cfg) {
+    $t = if ($cfg.Torch) { $cfg.Torch } else { "-" }
+    "torch $t, pymmcore $($cfg.MMApi), plugins: " + (@($cfg.Plugins | Sort-Object) -join ", ")
+}
+# "" if the update has the same torch / pymmcore / plugins as the bundle
+function Get-VariantChange([string]$bundle) {
+    $a = Get-Variant (Read-Json (Join-Path $bundle "bundle-config.json"))
+    $b = Get-Variant $Manifest.Variant
+    if ($a -eq $b) { return "" }
+    "This PC:    $a`nThe update: $b"
+}
+
+function Start-FullUpdate([string]$bundle) {
+    $bundle = [IO.Path]::GetFullPath($bundle).TrimEnd('\')
+    $parent = Split-Path $bundle -Parent
+    $leaf = Split-Path $bundle -Leaf
+    $new = Join-Path $parent "$leaf.new-$Stamp"
+    $oldKept = Join-Path $parent "$leaf.old-$Stamp"
+    $src = Join-Path $Here $Manifest.BundleDir
+    Log "faro full update $($Manifest.Date) -> $bundle"
+    $change = Get-VariantChange $bundle
+    if ($change) { Log "The bundle changes:"; foreach ($l in $change -split "`n") { Log "  $l" } }
+    $script:Git = Find-Git $bundle
+    if (-not $script:Git) { throw "git not found (this update has no git\ and the bundle has no bin\git)" }
+    if ([IO.Path]::GetPathRoot($src) -ne [IO.Path]::GetPathRoot($bundle)) {
+        $need = (Get-ChildItem -LiteralPath $src -Recurse -File -Force | Measure-Object Length -Sum).Sum
+        $free = (New-Object IO.DriveInfo $bundle).AvailableFreeSpace
+        if ($free -lt 1.1 * $need) {
+            throw ("not enough space on {0}: {1:N1} GB needed, {2:N1} GB free" -f [IO.Path]::GetPathRoot($bundle), ($need / 1GB), ($free / 1GB))
+        }
+    }
+    $moved = New-Object System.Collections.ArrayList
+    $swapped = $false
+    $results = @()
+    try {
+        # 1. The new bundle next to this one
+        Log "New bundle: $new"
+        Move-Path $src $new
+        $gitSrc = if (Test-Path -LiteralPath (Join-Path $Here "git\cmd\git.exe")) { Join-Path $Here "git" }
+                  elseif (Test-Path -LiteralPath (Join-Path $bundle "bin\git\cmd\git.exe")) { Join-Path $bundle "bin\git" } else { "" }
+        if ($gitSrc) {
+            robocopy $gitSrc (Join-Path $new "bin\git") /E /NFL /NDL /NJH /NJS /NP | Out-Null
+            if ($LASTEXITCODE -ge 8) { throw "copying git failed" }
+        }
+        # 2. This PC's faro\ and lab package, updated in the new bundle
+        foreach ($r in $Manifest.Repos) {
+            $d = Join-Path $new $r.Dir
+            if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force }
+            robocopy (Join-Path $bundle $r.Dir) $d /E /NFL /NDL /NJH /NJS /NP | Out-Null
+            if ($LASTEXITCODE -ge 8) { throw "copying $($r.Dir) failed" }
+        }
+        Set-GitConfig $new
+        $backup = Join-Path $new "update-backups\$Stamp"
+        New-Item -ItemType Directory -Force $backup | Out-Null
+        foreach ($r in $Manifest.Repos) { $results += Update-Repo $new $r $backup }
+        # 3. What only this PC's bundle has (in models\ and update-backups\: per entry)
+        $repoDirs = @($Manifest.Repos | ForEach-Object { $_.Dir })
+        foreach ($e in @(Get-ChildItem -LiteralPath $bundle -Force)) {
+            if ($repoDirs -contains $e.Name) { continue }
+            $items = if ($e.PSIsContainer -and ($e.Name -eq "models" -or $e.Name -eq "update-backups")) {
+                @(Get-ChildItem -LiteralPath $e.FullName -Force | ForEach-Object { "$($e.Name)\$($_.Name)" })
+            } else { @($e.Name) }
+            foreach ($rel in $items) {
+                if (Test-Path -LiteralPath (Join-Path $new $rel)) { continue }
+                Move-Path (Join-Path $bundle $rel) (Join-Path $new $rel)
+                [void]$moved.Add($rel)
+            }
+        }
+        if ($moved.Count) { Log "Taken over from this PC's bundle: $(@($moved) -join ', ')" }
+        # The microscope of a double-click on faro-napari.bat stays
+        $oldCfg = Read-Json (Join-Path $bundle "bundle-config.json")
+        $cfgFile = Join-Path $new "bundle-config.json"
+        $cfg = Read-Json $cfgFile
+        $cfg | Add-Member -NotePropertyName Microscope -NotePropertyValue "$($oldCfg.Microscope)" -Force
+        [IO.File]::WriteAllText($cfgFile, ($cfg | ConvertTo-Json -Depth 5), $Utf8)
+        $bat = Join-Path $new "faro-napari.bat"
+        if (Test-Path -LiteralPath $bat) {
+            $lines = [IO.File]::ReadAllLines($bat) -replace '^set "MICROSCOPE=.*"$', "set `"MICROSCOPE=$($oldCfg.Microscope)`""
+            [IO.File]::WriteAllLines($bat, [string[]]$lines, (New-Object Text.ASCIIEncoding))
+        }
+        # 4. The new bundle checks itself
+        Log "Checking the new bundle ..."
+        if ($env:FARO_UPDATE_TEST_FAIL -eq "check") { throw "test failure (FARO_UPDATE_TEST_FAIL)" }
+        $chk = Invoke-Program (Join-Path $new "python\python.exe") @("-P", (Join-Path $new "scripts\check_bundle.py")) -AllowFail
+        foreach ($l in @("$($chk.Out)`n$($chk.Err)" -split "`r?`n" | Where-Object { $_ -match '\[!!\]|CHECK|ALL OK|Error' })) { Log "  $l" }
+        if ($chk.Code) { throw "the new bundle failed its check (see above)" }
+        # 5. Swap the folders
+        try { [IO.Directory]::Move($bundle, $oldKept) }
+        catch { throw "the folder $bundle is in use (a program, a command window or VS Code has it open): close it and run the update again" }
+        try { [IO.Directory]::Move($new, $bundle) }
+        catch { [IO.Directory]::Move($oldKept, $bundle); throw "the new bundle could not be renamed to $bundle" }
+        $swapped = $true
+    } catch {
+        $err = $_.Exception.Message
+        if ($swapped) { throw }
+        $back = "this PC's bundle is as it was"
+        try {
+            for ($i = $moved.Count - 1; $i -ge 0; $i--) { Move-Path (Join-Path $new $moved[$i]) (Join-Path $bundle $moved[$i]) }
+            if (Test-Path -LiteralPath $new) { Remove-Item -LiteralPath $new -Recurse -Force }
+        } catch { $back = "putting things back failed, check $new and $bundle ($($_.Exception.Message))" }
+        throw "$err`nNothing was updated: $back."
+    }
+
+    $backup = Join-Path $bundle "update-backups\$Stamp"
+    Copy-Item -LiteralPath (Join-Path $Here "update.ps1") -Destination $backup
+    Copy-Item -LiteralPath (Join-Path $Here "manifest.json") -Destination $backup
+    # The undo renames this folder: it runs from a copy in %TEMP%, on one line
+    $u = "faro-undo-$Stamp.ps1"
+    [IO.File]::WriteAllText((Join-Path $backup "undo.bat"), (@(
+        "@echo off",
+        "rem Undoes the faro full update of ${Stamp}: back to the bundle from before it.",
+        "rem Runs from %TEMP%, as this folder is renamed during the undo.",
+        "copy /y `"%~dp0update.ps1`" `"%TEMP%\$u`" >nul & cd /d `"%TEMP%`" & powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%TEMP%\$u`" -Undo `"%~dp0.`" & pause"
+        ) -join "`r`n") + "`r`n", (New-Object Text.ASCIIEncoding))
+    [IO.File]::WriteAllText((Join-Path $backup "update-log.json"), ([ordered]@{
+        Kind = "full"; Stamp = $Stamp; Update = $Manifest.Date; OldFolder = $oldKept; Moved = @($moved); Repos = $results
+    } | ConvertTo-Json -Depth 6), $Utf8)
+    $line = "$Stamp  full update $($Manifest.Date) ($(Get-Variant $Manifest.Variant)): " + (@($results | ForEach-Object {
+        if ($_.Status -eq "updated") { "$($_.Dir) -> upstream $($_.Upstream.Substring(0, 7))" } else { "$($_.Dir) up to date" } }) -join ", ")
+    [IO.File]::AppendAllText((Join-Path $bundle "update-history.txt"), $line + "`r`n", $Utf8)
+    Write-Summary $results $backup
+    Log "The bundle from before the update: $oldKept"
+    Log "(delete it when the new one works; undo.bat needs it)"
+    [IO.File]::WriteAllText((Join-Path $backup "update.log"), $script:LogText.ToString(), $Utf8)
+    return $backup
+}
+
+# Undo of a full update: the folders swapped back, what was moved goes back
+function Start-UndoFull([string]$backup, $log) {
+    $bundle = Split-Path (Split-Path $backup -Parent) -Parent
+    $parent = Split-Path $bundle -Parent
+    $leaf = Split-Path $bundle -Leaf
+    $old = $log.OldFolder
+    if (-not (Test-Path -LiteralPath $old)) { throw "the bundle from before the update ($old) is no longer there: cannot undo" }
+    $procs = Get-BundleProcesses $bundle
+    if ($procs.Count) { throw "programs of this bundle are running ($(@($procs.ProcessName) -join ', ')): close them first" }
+    Log "Undo of the faro full update $($log.Update) (applied $($log.Stamp)): back to $old"
+    if (-not $Yes) {
+        $a = Read-Host "Back to the bundle from before this update? [y/N]"
+        if ($a -notmatch '^[yYjJ]') { Log "Cancelled."; return }
+    }
+    $undoStamp = Get-Date -Format "yyyy-MM-dd_HHmmss"
+    $moved = @($log.Moved)
+    for ($i = $moved.Count - 1; $i -ge 0; $i--) {
+        $from = Join-Path $bundle $moved[$i]; $to = Join-Path $old $moved[$i]
+        if ((Test-Path -LiteralPath $from) -and -not (Test-Path -LiteralPath $to)) { Move-Path $from $to }
+    }
+    $undone = Join-Path $parent "$leaf.undone-$undoStamp"
+    try { [IO.Directory]::Move($bundle, $undone) }
+    catch {
+        foreach ($rel in $moved) {
+            $from = Join-Path $old $rel; $to = Join-Path $bundle $rel
+            if ((Test-Path -LiteralPath $from) -and -not (Test-Path -LiteralPath $to)) { Move-Path $from $to }
+        }
+        throw "the folder $bundle is in use (a program, a command window or VS Code has it open): close it and try again"
+    }
+    [IO.Directory]::Move($old, $bundle)
+    [IO.File]::AppendAllText((Join-Path $bundle "update-history.txt"), "$undoStamp  undo of the full update $($log.Stamp)`r`n", $Utf8)
+    Log "Back to the bundle from before the update: $bundle"
+    Log "The updated one is now $undone (delete it when no longer needed)."
+}
+
 # ---------------------------------------------------------------- undo
 function Start-UndoUpdate([string]$backup) {
     $backup = [IO.Path]::GetFullPath($backup).TrimEnd('\')
     $bundle = Split-Path (Split-Path $backup -Parent) -Parent
     $log = Read-Json (Join-Path $backup "update-log.json")
+    if ($log.Kind -eq "full") { Start-UndoFull $backup $log; return }
     $script:Git = Find-Git $bundle
     if (-not $script:Git) { throw "git not found (bundle has no bin\git)" }
     Set-GitConfig $bundle
@@ -563,7 +766,9 @@ function Show-UpdateWindow {
 
     $info = New-Object System.Windows.Forms.Label
     $info.Location = "12,10"; $info.Size = "680,64"; $info.Anchor = "Top,Left,Right"
-    $info.Text = "This update contains:`n" + (@($Manifest.Repos | ForEach-Object {
+    $head = if ($IsFull) { "Full update: Python and all packages ($(Get-Variant $Manifest.Variant)), and:" }
+            else { "This update contains:" }
+    $info.Text = "$head`n" + (@($Manifest.Repos | ForEach-Object {
         "   $($_.Dir)  $($_.Short)  ($($_.Date))  $($_.Subject)" }) -join "`n")
     $f.Controls.Add($info)
 
@@ -586,9 +791,17 @@ function Show-UpdateWindow {
     $logBox.Location = "12,156"; $logBox.Size = "680,270"; $logBox.Anchor = "Top,Bottom,Left,Right"
     $logBox.Font = New-Object System.Drawing.Font("Consolas", 9)
     $logBox.BackColor = [System.Drawing.SystemColors]::Window
-    $logBox.Text = "Your own new files and your changes to existing files are kept and merged with the update.`r`n" +
+    $logBox.Text = if ($IsFull) {
+        "Python and all packages are replaced. faro and the lab package are updated: your own new files`r`n" +
+        "and your changes are kept and merged. The models, your own folders and the microscope choice`r`n" +
+        "are taken over. The bundle from before stays as <folder>.old-<date> until you delete it;`r`n" +
+        "undo.bat in update-backups\ swaps back.`r`n" +
+        "`r`nClose napari, Jupyter, VS Code and command windows of this folder before updating.`r`n"
+    } else {
+        "Your own new files and your changes to existing files are kept and merged with the update.`r`n" +
         "Files you changed are copied to update-backups\ first; undo.bat there undoes the update.`r`n" +
         "`r`nClose napari and Jupyter of this folder before updating.`r`n"
+    }
     $f.Controls.Add($logBox)
 
     $ok = New-Object System.Windows.Forms.Button
@@ -625,12 +838,20 @@ function Show-UpdateWindow {
                 "faro update", "RetryCancel", "Warning")
             if ($a -ne "Retry") { return }
         }
+        if ($IsFull) {
+            $change = Get-VariantChange $target
+            if ($change) {
+                $a = [System.Windows.Forms.MessageBox]::Show($f, "This update changes the bundle:`n`n$change`n`nContinue?",
+                    "faro update", "YesNo", "Question")
+                if ($a -ne "Yes") { return }
+            }
+        }
         $ok.Enabled = $false; $browse.Enabled = $false; $box.ReadOnly = $true; $close.Enabled = $false
         $logBox.Clear()
         $script:LogBox = $logBox
         $f.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
         try {
-            $script:BackupDir = Start-Update $target
+            $script:BackupDir = if ($IsFull) { Start-FullUpdate $target } else { Start-Update $target }
             Log ""
             Log "Done."
             $status.Text = "Updated."; $status.ForeColor = [System.Drawing.Color]::DarkGreen
@@ -656,13 +877,14 @@ try {
         exit 0
     }
     $Manifest = Read-Json (Join-Path $Here "manifest.json")
+    $IsFull = $Manifest.Kind -eq "full"
     if ($Yes) {
         $target = if ($Bundle) { $Bundle } else { Find-Bundle }
         $why = Test-Bundle $target
         if ($why) { throw "$target`: $why" }
         $procs = Get-BundleProcesses $target
         if ($procs.Count) { throw "programs of this bundle are running: $(@($procs.ProcessName) -join ', ')" }
-        [void](Start-Update $target)
+        if ($IsFull) { [void](Start-FullUpdate $target) } else { [void](Start-Update $target) }
         Log "Done."
     } else {
         [System.Windows.Forms.Application]::EnableVisualStyles()

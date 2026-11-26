@@ -24,10 +24,11 @@ the top of `build-bundle.ps1`. Run it again on an existing bundle to update it
 ## Updates for a PC without internet
 
 `make-update.ps1` builds one self-extracting `.exe` with the code of faro and
-a lab package, one commit each, without history (~4 MB, plus ~22 MB MinGit).
-Double-click `make-update.bat`: it asks for everything (Enter = default; the
-last choices are the defaults next time):
+a lab package, one commit each, without history (~4 MB, plus ~22 MB MinGit),
+or a full update (below). Double-click `make-update.bat`: it asks for
+everything (Enter = default; the last choices are the defaults next time):
 
+- code or full update
 - where the code comes from: GitHub (a branch, tag or commit of faro and of
   the lab package; default `main`) or a local bundle folder (the commits
   checked out in its clones; uncommitted changes are not shipped)
@@ -63,7 +64,35 @@ No admin rights, no internet. The PC can be at any older version. The updater
 - changed files are copied to `update-backups\<date>\` first;
   `update-backups\<date>\undo.bat` undoes the update
 
-Python packages and models are not touched by an update.
+Python packages and models are not touched by a code update. At the end of
+every update git packs the repositories (`git gc`).
+
+### Full update (Python, packages, code)
+
+Choose "full" in the menu (or `-Full -Bundle <bundle>`): the `.exe` holds the
+whole builder bundle as built (CPU or GPU), without its clones (the code comes
+as snapshots like above) and without the big models (`-Models` includes them,
+e.g. when a plugin was added). CPU bundle: ~0.7 GB.
+
+On the PC, the bundle there is not changed until the last step:
+
+1. the new bundle goes next to it (`<folder>.new-<date>`)
+2. `faro\` and the lab package are copied from the PC's bundle and updated
+   there with the rules above (own files and changes kept)
+3. what only the PC's bundle has moves over: models, own folders and files
+   (e.g. data), `Micro-Manager*`, `update-backups\`, `update-history.txt`;
+   the microscope of `faro-napari.bat` stays
+4. the new bundle checks itself (`scripts\check_bundle.py`)
+5. the folders are swapped; the old bundle stays as `<folder>.old-<date>`
+   until it is deleted
+
+A change of torch / pymmcore / plugins (e.g. GPU -> CPU) is shown and must be
+confirmed. An error before step 5 puts everything back and deletes the new
+folder. Undo: `update-backups\<date>\undo.bat` swaps the folders back.
+Windows does not start an `.exe` of 4 GB or more; `make-update` warns.
+
+Without questions, `-Yes` uses only the parameters and the built-in defaults
+(not the last answers of the menu).
 
 ## Layout
 
