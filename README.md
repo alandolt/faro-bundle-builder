@@ -53,8 +53,11 @@ No admin rights, no internet. The PC can be at any older version. The updater
 
 - new own files stay; one with the name of a new file of the update is renamed
   to `<name>.local-<date>.<ext>`
-- changes to existing files are merged with the update; where both changed the
-  same lines, the update wins
+- changes to existing files are merged with the update line by line (e.g. a
+  config group added by the update and presets changed on the PC); where both
+  added lines at the same place (e.g. each a new config group), both are kept;
+  where both changed the same lines, the update wins
+- if anything fails in a repository, it is put back as it was
 - a notebook (`.ipynb`) changed locally and by the update is not merged: the
   update's version keeps the name, the local one becomes `.local-<date>.ipynb`
 - changed files are copied to `update-backups\<date>\` first;

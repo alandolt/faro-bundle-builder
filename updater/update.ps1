@@ -13,8 +13,11 @@
 #     on top of what the bundle has; no history is needed
 #   - your own new files are kept; one with the name of a new upstream file is
 #     renamed to <name>.local-<date>.<ext>
-#   - your changes to existing files are kept and merged with the update; where
-#     both changed the same lines, the update wins (your file is in the backup)
+#   - your changes to existing files are kept and merged with the update line
+#     by line; where you and the update both added lines at the same place,
+#     both are kept; where both changed the same lines, the update wins (your
+#     file is in the backup)
+#   - if anything fails in a repository, it is put back as it was
 #   - a notebook (.ipynb) you changed that the update also changes is not merged:
 #     yours is kept as <name>.local-<date>.ipynb
 #   - every file you changed is copied to update-backups\<date>\ first
@@ -196,26 +199,69 @@ function Copy-Into([string]$src, [string]$dst) {
     Copy-Item -LiteralPath $src -Destination $dst -Force
 }
 
-# Conflict of a re-applied local change in $f: merge line by line, the update
-# wins where both changed the same lines; otherwise take the update's file.
+# Conflict blocks of "git merge-file --diff3" (markers of $MarkerSize characters):
+#   both sides only added lines (nothing there before) -> keep both, the update's first
+#   both changed the same lines                         -> the update's lines
+# Text in Latin-1: every byte stays as it is, whatever the file's encoding.
+$MarkerSize = 15
+function Resolve-Blocks([string]$text) {
+    $nl = if ($text.Contains("`r`n")) { "`r`n" } else { "`n" }
+    $lt = '<' * $MarkerSize; $bar = '|' * $MarkerSize; $eq = '=' * $MarkerSize; $gt = '>' * $MarkerSize
+    $out = New-Object Text.StringBuilder
+    $parts = @{ ours = (New-Object Text.StringBuilder); base = (New-Object Text.StringBuilder); theirs = (New-Object Text.StringBuilder) }
+    $state = "text"; $both = 0; $theirsWon = 0
+    foreach ($line in [regex]::Split($text, '(?<=\n)')) {
+        if ($line -eq "") { continue }
+        $t = $line.TrimEnd("`r", "`n")
+        if ($state -eq "text") {
+            if ($t.StartsWith("$lt ")) { $state = "ours"; foreach ($p in $parts.Values) { [void]$p.Clear() } }
+            else { [void]$out.Append($line) }
+        } elseif ($state -eq "ours" -and $t.StartsWith("$bar ")) { $state = "base" }
+        elseif ($state -eq "base" -and $t -eq $eq) { $state = "theirs" }
+        elseif ($state -eq "theirs" -and $t.StartsWith("$gt ")) {
+            $theirs = $parts.theirs.ToString()
+            [void]$out.Append($theirs)
+            if ($parts.base.Length -eq 0) {
+                if ($theirs -and -not $theirs.EndsWith("`n")) { [void]$out.Append($nl) }
+                [void]$out.Append($parts.ours.ToString())
+                $both++
+            } else { $theirsWon++ }
+            $state = "text"
+        } else { [void]$parts[$state].Append($line) }
+    }
+    if ($state -ne "text") { throw "unexpected merge output" }
+    [pscustomobject]@{ Text = $out.ToString(); Both = $both; TheirsWon = $theirsWon }
+}
+
+# Conflict of a re-applied local change in $f: merge line by line (see
+# Resolve-Blocks); a file that cannot be merged (binary): the update's file.
 function Resolve-Conflict([string]$dir, [string]$f, [string]$stash, [string]$new, [string]$tmp) {
     $hasBase = Git-Exists $dir "$stash^1:$f"
     $hasLocal = Git-Exists $dir "$stash`:$f"
     $hasUp = Git-Exists $dir "$new`:$f"
     if ($hasBase -and $hasLocal -and $hasUp -and $f -notlike '*.ipynb') {
-        $L = Join-Path $tmp "local"; $B = Join-Path $tmp "base"; $U = Join-Path $tmp "upstream"
+        $L = Join-Path $tmp "local"; $B = Join-Path $tmp "base"; $U = Join-Path $tmp "upstream"; $M = Join-Path $tmp "merged"
         Invoke-Git $dir @("cat-file", "blob", "$stash`:$f") -OutFile $L | Out-Null
         Invoke-Git $dir @("cat-file", "blob", "$stash^1:$f") -OutFile $B | Out-Null
         Invoke-Git $dir @("cat-file", "blob", "$new`:$f") -OutFile $U | Out-Null
-        $m = Invoke-Git $dir @("merge-file", "--theirs", $L, $B, $U) -AllowFail
-        if ($m.Code -eq 0) {
+        # exit code: number of conflicts (0-127), 255 = cannot merge (binary)
+        # (PowerShell variable names ignore case: $merge, not $m next to $M)
+        $merge = Invoke-Git $dir @("merge-file", "-p", "--diff3", "--marker-size=$MarkerSize",
+            "-L", "yours", "-L", "base", "-L", "update", $L, $B, $U) -AllowFail -OutFile $M
+        if ($merge.Code -ge 0 -and $merge.Code -le 127) {
+            $latin = [Text.Encoding]::GetEncoding(28591)
+            $res = Resolve-Blocks ($latin.GetString([IO.File]::ReadAllBytes($M)))
+            [IO.File]::WriteAllBytes($M, $latin.GetBytes($res.Text))
             # Into the index and out again: the file gets the line endings and
             # attributes of the repository, like any checked-out file.
-            $blob = Git-Value $dir @("hash-object", "-w", "--no-filters", $L)
+            $blob = Git-Value $dir @("hash-object", "-w", "--no-filters", $M)
             $mode = (Git-Value $dir @("ls-tree", $new, "--", $f)).Split(' ')[0]
             Invoke-Git $dir @("update-index", "--cacheinfo", "$mode,$blob,$f") | Out-Null
             Invoke-Git $dir @("checkout-index", "-f", "--", $f) | Out-Null
-            return "merged (your other changes kept; the update won where both changed the same lines)"
+            $how = @()
+            if ($res.Both) { $how += "where you and the update both added lines at the same place, both are kept" }
+            if ($res.TheirsWon) { $how += "where both changed the same lines, the update won" }
+            return "merged, your other changes kept; " + ($how -join "; ") + " (your file is in the backup)"
         }
     }
     if ($hasUp) {
@@ -273,65 +319,94 @@ function Update-Repo([string]$bundle, $r, [string]$backup) {
             $res.Backed += $f
         }
     }
-    # 3. Notebooks changed by you and by the update: yours under a new name
-    foreach ($f in $local) {
-        if ($f -notlike '*.ipynb' -or -not $upChanged.Contains($f)) { continue }
-        $src = Join-Path $dir (Win $f)
-        if (Test-Path -LiteralPath $src -PathType Leaf) {
-            $to = Get-LocalName $dir $f
-            Copy-Item -LiteralPath $src -Destination (Join-Path $dir (Win $to))
-            $res.NotebookCopies += [ordered]@{ From = $f; To = $to }
-        }
-        Invoke-Git $dir @("checkout", "HEAD", "--", $f) | Out-Null
-    }
-    # 4. Your new files with the name of a new file of the update: renamed
-    #    (unless they are the same file)
-    foreach ($u in (Invoke-Git $dir @("ls-files", "--others")).Lines) {
-        if (-not $newFiles.Contains($u)) { continue }
-        $hash = (Invoke-Git $dir @("hash-object", "--path=$u", "--", $u) -AllowFail).Out.Trim()
-        $blob = (Invoke-Git $dir @("rev-parse", "$new`:$u") -AllowFail).Out.Trim()
-        if ($hash -and $hash -eq $blob) {
-            # Same file: it stays; backed up, so an undo puts it back
-            Copy-Into (Join-Path $dir (Win $u)) (Join-Path $backup "$($r.Dir)\$(Win $u)")
-            $res.Backed += $u
-            continue
-        }
-        $to = Get-LocalName $dir $u
-        Move-Item -LiteralPath (Join-Path $dir (Win $u)) -Destination (Join-Path $dir (Win $to))
-        $res.Renamed += [ordered]@{ From = $u; To = $to }
-    }
-    # 5. Put your changes aside, move to the update, put them back
     $stash = ""
-    if ((Invoke-Git $dir @("status", "--porcelain", "--untracked-files=no")).Lines.Count) {
-        Invoke-Git $dir @("stash", "push", "-m", "faro update $Stamp") | Out-Null
-        $stash = Git-Value $dir @("rev-parse", "refs/stash")
-        Invoke-Git $dir @("update-ref", "refs/faro-update/$Stamp", $stash) | Out-Null   # kept for undo / by hand
+    try {
+        # 3. Notebooks changed by you and by the update: yours under a new name
+        foreach ($f in $local) {
+            if ($f -notlike '*.ipynb' -or -not $upChanged.Contains($f)) { continue }
+            $src = Join-Path $dir (Win $f)
+            if (Test-Path -LiteralPath $src -PathType Leaf) {
+                $to = Get-LocalName $dir $f
+                Copy-Item -LiteralPath $src -Destination (Join-Path $dir (Win $to))
+                $res.NotebookCopies += [ordered]@{ From = $f; To = $to }
+            }
+            Invoke-Git $dir @("checkout", "HEAD", "--", $f) | Out-Null
+        }
+        # 4. Your new files with the name of a new file of the update: renamed
+        #    (unless they are the same file)
+        foreach ($u in (Invoke-Git $dir @("ls-files", "--others")).Lines) {
+            if (-not $newFiles.Contains($u)) { continue }
+            $hash = (Invoke-Git $dir @("hash-object", "--path=$u", "--", $u) -AllowFail).Out.Trim()
+            $blob = (Invoke-Git $dir @("rev-parse", "$new`:$u") -AllowFail).Out.Trim()
+            if ($hash -and $hash -eq $blob) {
+                # Same file: it stays; backed up, so an undo puts it back
+                Copy-Into (Join-Path $dir (Win $u)) (Join-Path $backup "$($r.Dir)\$(Win $u)")
+                $res.Backed += $u
+                continue
+            }
+            $to = Get-LocalName $dir $u
+            Move-Item -LiteralPath (Join-Path $dir (Win $u)) -Destination (Join-Path $dir (Win $to))
+            $res.Renamed += [ordered]@{ From = $u; To = $to }
+        }
+        # 5. Put your changes aside, move to the update, put them back
+        if ((Invoke-Git $dir @("status", "--porcelain", "--untracked-files=no")).Lines.Count) {
+            Invoke-Git $dir @("stash", "push", "-m", "faro update $Stamp") | Out-Null
+            $stash = Git-Value $dir @("rev-parse", "refs/stash")
+            Invoke-Git $dir @("update-ref", "refs/faro-update/$Stamp", $stash) | Out-Null   # kept for undo / by hand
+        }
+        Invoke-Git $dir @("reset", "-q", "--hard", $new) | Out-Null
+        if ($stash) {
+            $ap = Invoke-Git $dir @("stash", "apply", $stash) -AllowFail
+            # Test of the rollback: FARO_UPDATE_TEST_FAIL=<repo folder> fails here
+            if ($env:FARO_UPDATE_TEST_FAIL -eq $r.Dir) { throw "test failure (FARO_UPDATE_TEST_FAIL)" }
+            $conf = @((Invoke-Git $dir @("diff", "--name-only", "--diff-filter=U")).Lines)
+            if ($ap.Code -and -not $conf.Count) { throw "your changes could not be put back on the update: $($ap.Err)" }
+            $tmp = Join-Path $backup ".merge-tmp"
+            New-Item -ItemType Directory -Force $tmp | Out-Null
+            foreach ($f in $conf) {
+                $how = Resolve-Conflict $dir $f $stash $new $tmp
+                $res.Conflicts += [ordered]@{ File = $f; Result = $how }
+            }
+            Remove-Item -LiteralPath $tmp -Recurse -Force
+            Invoke-Git $dir @("reset", "-q") | Out-Null   # nothing staged; the files stay as they are
+            if ((Git-Value $dir @("rev-parse", "stash@{0}")) -eq $stash) { Invoke-Git $dir @("stash", "drop", "-q") | Out-Null }
+        }
+        $res.Kept = @((Invoke-Git $dir @("diff", "--name-only", "HEAD")).Lines)
+        # State right after the update (an undo saves only what changed after it)
+        $after = Git-Value $dir @("stash", "create")
+        if (-not $after) { $after = $new }
+        Invoke-Git $dir @("update-ref", "refs/faro-update/$Stamp-after", $after) | Out-Null
+        $res.After = $after
+    } catch {
+        # Anything failed: this repository back to exactly how it was
+        $err = $_.Exception.Message
+        try {
+            Invoke-Git $dir @("reset", "-q", "--hard", $old) | Out-Null
+            if ($stash) {
+                Invoke-Git $dir @("stash", "apply", $stash) | Out-Null
+                Invoke-Git $dir @("reset", "-q") | Out-Null
+                if ((Git-Value $dir @("rev-parse", "stash@{0}")) -eq $stash) { Invoke-Git $dir @("stash", "drop", "-q") | Out-Null }
+            }
+            foreach ($f in @($res.Backed)) {
+                $src = Join-Path $backup "$($r.Dir)\$(Win $f)"
+                if (Test-Path -LiteralPath $src) { Copy-Into $src (Join-Path $dir (Win $f)) }
+            }
+            foreach ($x in @($res.NotebookCopies)) {
+                $to = Join-Path $dir (Win $x.To)
+                if (Test-Path -LiteralPath $to) { Remove-Item -LiteralPath $to -Force }
+            }
+            foreach ($x in @($res.Renamed)) {
+                $from = Join-Path $dir (Win $x.From); $to = Join-Path $dir (Win $x.To)
+                if ((Test-Path -LiteralPath $to) -and -not (Test-Path -LiteralPath $from)) { Move-Item -LiteralPath $to -Destination $from }
+            }
+            $back = "put back as it was"
+        } catch {
+            $back = "could NOT be put back automatically: your files are in $backup (and in git: refs/faro-update/$Stamp)"
+        }
+        throw "$($r.Dir): $err`n$($r.Dir) $back."
     }
-    Invoke-Git $dir @("reset", "-q", "--hard", $new) | Out-Null
     $res.NewHead = $new
     $res.Status = "updated"
-    if ($stash) {
-        $ap = Invoke-Git $dir @("stash", "apply", $stash) -AllowFail
-        $conf = @((Invoke-Git $dir @("diff", "--name-only", "--diff-filter=U")).Lines)
-        if ($ap.Code -and -not $conf.Count) {
-            throw "$($r.Dir): your changes could not be put back. They are in $backup (and in git: refs/faro-update/$Stamp).`n$($ap.Err)"
-        }
-        $tmp = Join-Path $backup ".merge-tmp"
-        New-Item -ItemType Directory -Force $tmp | Out-Null
-        foreach ($f in $conf) {
-            $how = Resolve-Conflict $dir $f $stash $new $tmp
-            $res.Conflicts += [ordered]@{ File = $f; Result = $how }
-        }
-        Remove-Item -LiteralPath $tmp -Recurse -Force
-        Invoke-Git $dir @("reset", "-q") | Out-Null   # nothing staged; the files stay as they are
-        if ((Git-Value $dir @("rev-parse", "stash@{0}")) -eq $stash) { Invoke-Git $dir @("stash", "drop", "-q") | Out-Null }
-    }
-    $res.Kept = @((Invoke-Git $dir @("diff", "--name-only", "HEAD")).Lines)
-    # State right after the update (an undo saves only what changed after it)
-    $after = Git-Value $dir @("stash", "create")
-    if (-not $after) { $after = $new }
-    Invoke-Git $dir @("update-ref", "refs/faro-update/$Stamp-after", $after) | Out-Null
-    $res.After = $after
     Log "$($r.Dir): updated $($old.Substring(0, 7)) -> $($r.Short) (upstream $($r.Date): $($r.Subject))"
     return $res
 }
@@ -391,6 +466,16 @@ function Start-Update([string]$bundle) {
             $results += Update-Repo $bundle $r $backup
             [IO.File]::WriteAllText($logFile, ([ordered]@{ Stamp = $Stamp; Update = $Manifest.Date; Repos = $results } | ConvertTo-Json -Depth 6), $Utf8)
         }
+    } catch {
+        $msg = $_.Exception.Message
+        $done = @($results | Where-Object { $_.Status -eq "updated" })
+        if ($done.Count) {
+            $names = @($done | ForEach-Object { $_.Dir }) -join ", "
+            [IO.File]::AppendAllText((Join-Path $bundle "update-history.txt"),
+                "$Stamp  update $($Manifest.Date): only $names (then an error)`r`n", $Utf8)
+            $msg += "`n`nAlready updated before the error: $names. Run the update again, or undo it: $backup\undo.bat"
+        }
+        throw $msg
     } finally {
         [IO.File]::WriteAllText((Join-Path $backup "update.log"), $script:LogText.ToString(), $Utf8)
     }
