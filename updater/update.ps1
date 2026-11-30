@@ -24,6 +24,9 @@
 #   - git housekeeping (gc) at the end
 # A full update (manifest Kind "full") also replaces Python and all packages:
 # see "full update" below.
+# Windows 7 (manifest Win7, from make-update-w7.ps1): code updates of the
+# Windows 7 bundle only (no bundle-config.json there, see Test-Win7Bundle);
+# afterwards an import check. Needs PowerShell 5.1 (WMF 5.1) on Windows 7.
 param(
     [string]$Bundle = "",
     [switch]$Yes,
@@ -145,7 +148,11 @@ function Read-Json([string]$path) { [IO.File]::ReadAllText($path) | ConvertFrom-
 # "" if $p is a bundle this update fits, else the reason why not
 function Test-Bundle([string]$p) {
     if (-not $p) { return "No folder chosen" }
-    if (-not (Test-Path -LiteralPath (Join-Path $p "bundle-config.json"))) { return "No faro bundle in this folder (bundle-config.json missing)" }
+    if ($Manifest.Win7) { return (Test-Win7Bundle $p) }
+    if (-not (Test-Path -LiteralPath (Join-Path $p "bundle-config.json"))) {
+        if (Test-Path -LiteralPath (Join-Path $p "env\pyproject.toml")) { return "This is a Windows 7 bundle: it needs an update made with make-update-w7" }
+        return "No faro bundle in this folder (bundle-config.json missing)"
+    }
     try { $cfg = Read-Json (Join-Path $p "bundle-config.json") } catch { return "bundle-config.json cannot be read" }
     if ((Norm-Url $cfg.LabUrl) -ne (Norm-Url $Manifest.LabUrl)) {
         return "This update is for $($Manifest.LabDir); this bundle has $(Get-LabDir $cfg.LabUrl)"
@@ -154,6 +161,44 @@ function Test-Bundle([string]$p) {
         if (-not (Test-Path -LiteralPath (Join-Path $p "$($r.Dir)\.git"))) { return "$($r.Dir)\ in this folder is not a git clone" }
     }
     return ""
+}
+# Windows 7 bundle (made by its own build-bundle.ps1, e.g. C:\faro-aoki-w7): no
+# bundle-config.json; python\, env\pyproject.toml and the clones; the lab
+# package's clone must come from the update's repository.
+function Test-Win7Bundle([string]$p) {
+    if (Test-Path -LiteralPath (Join-Path $p "bundle-config.json")) { return "This update is for a Windows 7 bundle; this folder has a Windows 10/11 bundle" }
+    foreach ($f in "python\python.exe", "env\pyproject.toml") {
+        if (-not (Test-Path -LiteralPath (Join-Path $p $f))) { return "No faro Windows 7 bundle in this folder ($f missing)" }
+    }
+    foreach ($r in $Manifest.Repos) {
+        if (-not (Test-Path -LiteralPath (Join-Path $p "$($r.Dir)\.git"))) { return "$($r.Dir)\ in this folder is not a git clone" }
+    }
+    $cfgFile = Join-Path $p "$($Manifest.LabDir)\.git\config"
+    if (Test-Path -LiteralPath $cfgFile) {
+        $urls = @([regex]::Matches([IO.File]::ReadAllText($cfgFile), '(?m)^\s*url\s*=\s*(.+?)\s*$') | ForEach-Object { Norm-Url $_.Groups[1].Value })
+        if ($urls.Count -and $urls -notcontains (Norm-Url $Manifest.LabUrl)) {
+            return "This update is for $($Manifest.LabUrl); $($Manifest.LabDir)\ in this folder comes from somewhere else"
+        }
+    }
+    return ""
+}
+# After a Windows 7 update: do faro and the lab package still import with the
+# bundle's packages? (the update brings code only; new code may need a package
+# the bundle does not have). Only a warning: undo.bat goes back.
+function Test-Win7Import([string]$bundle, [string]$backup) {
+    $py = Join-Path $bundle "env\.venv\Scripts\python.exe"
+    if (-not (Test-Path -LiteralPath $py)) { Log "Import check skipped (env\.venv\Scripts\python.exe missing)"; return }
+    $mods = @("faro", ($Manifest.LabDir -replace '-', '_'))
+    Log ""
+    Log "Checking: python -c `"import $($mods -join ', ')`" ..."
+    # -P: not from the current folder
+    $chk = Invoke-Program $py @("-P", "-c", "import $($mods -join ', ')") -AllowFail
+    if ($chk.Code) {
+        $tail = @("$($chk.Err)" -split "`r?`n" | Where-Object { $_ } | Select-Object -Last 4)
+        Log "WARNING: the updated code does not start with this bundle's packages:"
+        foreach ($l in $tail) { Log "    $l" }
+        Log "The bundle probably needs a rebuild with new packages. To go back: $backup\undo.bat"
+    } else { Log "OK: $($mods -join ' and ') import" }
 }
 # The default folder of the update, else a fitting bundle at the top of a drive
 function Find-Bundle {
@@ -508,6 +553,7 @@ function Start-Update([string]$bundle) {
         else { "$($_.Dir) up to date" } }) -join ", ")
     [IO.File]::AppendAllText((Join-Path $bundle "update-history.txt"), $line + "`r`n", $Utf8)
     Write-Summary $results $backup
+    if ($Manifest.Win7) { Test-Win7Import $bundle $backup }
     [IO.File]::WriteAllText((Join-Path $backup "update.log"), $script:LogText.ToString(), $Utf8)
     return $backup
 }

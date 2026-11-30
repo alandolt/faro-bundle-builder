@@ -8,6 +8,8 @@
 !/build-bundle.ps1
 !/make-update.bat
 !/make-update.ps1
+!/make-update-w7.bat
+!/make-update-w7.ps1
 !/files/
 !/updater/
 !/tools/

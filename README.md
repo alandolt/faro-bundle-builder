@@ -94,10 +94,36 @@ Windows does not start an `.exe` of 4 GB or more; `make-update` warns.
 Without questions, `-Yes` uses only the parameters and the built-in defaults
 (not the last answers of the menu).
 
+### Windows 7 bundle (`C:\faro-aoki-w7`)
+
+`make-update-w7.ps1` (double-click `make-update-w7.bat`) builds a code update
+for the Windows 7 bundle, which is made by its own `build-bundle.ps1` in
+`C:\faro-aoki-w7`. Code only, from GitHub (default `main` of faro and the lab
+package); packages are never updated and a full update is not supported (the
+new code must run with the bundle's packages). Output:
+`faro-update-<lab>-w7-<date>.exe`, default target `C:\<lab repo>-w7`.
+
+- It ships MinGit 2.46.2, the last Git for Windows that runs on Windows 7
+  (fixed version, kept in `cache\win7\`).
+- Same updater (`updater\update.ps1`): the manifest says `Win7`, so it accepts
+  only a Windows 7 bundle (no `bundle-config.json`; `python\`,
+  `env\pyproject.toml`, the clones), and a normal update refuses it. After the
+  update it checks that faro and the lab package still import with the
+  bundle's packages (a warning only; `undo.bat` goes back).
+- The Windows 7 PC needs PowerShell 5.1: WMF 5.1 and .NET 4.6.2, installed by
+  the bundle's `1_prerequisites.bat`. `update.cmd` says so when it is missing.
+- Last answers: `cache\make-update-w7-last.json`.
+
+```bat
+powershell -ExecutionPolicy Bypass -File make-update-w7.ps1 -Yes
+```
+
 ## Layout
 
 - `build-bundle.ps1`: the builder; `build-bundle.bat` starts it
 - `make-update.ps1`: offline update `.exe`; `make-update.bat` starts it
+- `make-update-w7.ps1`: the same for the Windows 7 bundle (code only);
+  `make-update-w7.bat` starts it
 - `updater\`: what runs on the PC (`update.cmd` starts `update.ps1`)
 - `tools\7zSD-user.sfx`: self-extractor that starts the updater (see
   `tools\README.md`; why it needs its own manifest)
