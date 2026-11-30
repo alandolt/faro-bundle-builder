@@ -22,6 +22,8 @@
 #     yours is kept as <name>.local-<date>.ipynb
 #   - every file you changed is copied to update-backups\<date>\ first
 #   - git housekeeping (gc) at the end
+# A code update can also bring packages installed from git (manifest Packages,
+# wheels\*.whl): see "packages" below.
 # A full update (manifest Kind "full") also replaces Python and all packages:
 # see "full update" below.
 # Windows 7 (manifest Win7, from make-update-w7.ps1): code updates of the
@@ -33,7 +35,9 @@ param(
     [string]$Undo = ""
 )
 $ErrorActionPreference = "Stop"
-$Here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$UpdPkgs = @()   # the update's packages (manifest Packages), set in main
+$script:Warnings = 0   # failed checks after the update (import, pip check): orange status
+$Here =Split-Path -Parent $MyInvocation.MyCommand.Path
 $Stamp = Get-Date -Format "yyyy-MM-dd_HHmmss"
 $Today = Get-Date -Format "yyyy-MM-dd"
 $Utf8 = New-Object Text.UTF8Encoding $false
@@ -160,6 +164,7 @@ function Test-Bundle([string]$p) {
     foreach ($r in $Manifest.Repos) {
         if (-not (Test-Path -LiteralPath (Join-Path $p "$($r.Dir)\.git"))) { return "$($r.Dir)\ in this folder is not a git clone" }
     }
+    if ($UpdPkgs.Count -and -not (Test-Path -LiteralPath (Join-Path $p "python\python.exe"))) { return "python\python.exe missing in this folder" }
     return ""
 }
 # Windows 7 bundle (made by its own build-bundle.ps1, e.g. C:\faro-aoki-w7): no
@@ -182,23 +187,24 @@ function Test-Win7Bundle([string]$p) {
     }
     return ""
 }
-# After a Windows 7 update: do faro and the lab package still import with the
-# bundle's packages? (the update brings code only; new code may need a package
-# the bundle does not have). Only a warning: undo.bat goes back.
-function Test-Win7Import([string]$bundle, [string]$backup) {
-    $py = Join-Path $bundle "env\.venv\Scripts\python.exe"
-    if (-not (Test-Path -LiteralPath $py)) { Log "Import check skipped (env\.venv\Scripts\python.exe missing)"; return }
-    $mods = @("faro", ($Manifest.LabDir -replace '-', '_'))
+# After a Windows 7 update, or one with packages: do faro, the lab package and
+# the packages still import with the bundle's packages? (new code may need a
+# package the bundle does not have; a wheel is installed without its
+# dependencies). Only a warning: undo.bat goes back.
+function Test-Import([string]$py, [string]$backup) {
+    if (-not (Test-Path -LiteralPath $py)) { Log "Import check skipped ($py missing)"; return }
+    $mods = @("faro", ($Manifest.LabDir -replace '-', '_')) + @($UpdPkgs | ForEach-Object { $_.Module })
     Log ""
     Log "Checking: python -c `"import $($mods -join ', ')`" ..."
     # -P: not from the current folder
     $chk = Invoke-Program $py @("-P", "-c", "import $($mods -join ', ')") -AllowFail
     if ($chk.Code) {
         $tail = @("$($chk.Err)" -split "`r?`n" | Where-Object { $_ } | Select-Object -Last 4)
+        $script:Warnings++
         Log "WARNING: the updated code does not start with this bundle's packages:"
         foreach ($l in $tail) { Log "    $l" }
         Log "The bundle probably needs a rebuild with new packages. To go back: $backup\undo.bat"
-    } else { Log "OK: $($mods -join ' and ') import" }
+    } else { Log "OK: $($mods -join ', ') import" }
 }
 # The default folder of the update, else a fitting bundle at the top of a drive
 function Find-Bundle {
@@ -472,6 +478,94 @@ function Update-Repo([string]$bundle, $r, [string]$backup) {
     return $res
 }
 
+# ---------------------------------------------------------------- packages
+# A code update can bring packages the bundle installed from git (manifest
+# Packages, wheels\<file>.whl). Each is installed into the bundle's Python with
+# pip --no-deps --no-index (the other packages stay as they are). The files of
+# the installed version (its RECORD) are copied to update-backups\<date>\packages\
+# first: an error or undo.bat puts them back. Already that commit (its
+# direct_url.json): left as it is.
+function Find-DistInfo([string]$site, [string]$name) {
+    $n = $name -replace '[-_.]+', '_'
+    Get-ChildItem -LiteralPath $site -Directory -Filter "$n-*.dist-info" -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match "^$([regex]::Escape($n))-\d" } | Select-Object -First 1
+}
+# Full paths of the files of an installed package (RECORD: path,hash,size; a
+# path with a comma is quoted)
+function Get-RecordFiles([string]$distInfo) {
+    $site = Split-Path $distInfo -Parent
+    $rec = Join-Path $distInfo "RECORD"
+    if (-not (Test-Path -LiteralPath $rec)) { throw "$distInfo has no RECORD" }
+    foreach ($line in [IO.File]::ReadAllLines($rec)) {
+        if (-not $line) { continue }
+        $p = if ($line.StartsWith('"')) { $line.Substring(1, $line.IndexOf('",', 1) - 1).Replace('""', '"') } else { $line.Split(',')[0] }
+        [IO.Path]::GetFullPath((Join-Path $site $p))
+    }
+}
+function Invoke-Pip([string]$bundle, [string[]]$PipArgs, [switch]$AllowFail) {
+    Invoke-Program (Join-Path $bundle "python\python.exe") (@("-P", "-m", "pip") + $PipArgs + @("--disable-pip-version-check")) `
+        -AllowFail:$AllowFail -What "pip $($PipArgs[0])"
+}
+# The package as before the update: the update's version removed, the backed-up files back
+function Restore-Package([string]$bundle, [string]$backup, $res) {
+    Invoke-Pip $bundle @("uninstall", "-y", $res.Name) -AllowFail | Out-Null
+    $py = Join-Path $bundle "python"
+    foreach ($rel in @($res.Files)) {
+        Copy-Into (Join-Path $backup "packages\$($res.Name)\$rel") (Join-Path $py $rel)
+    }
+}
+function Update-Packages([string]$bundle, [string]$backup) {
+    $site = Join-Path $bundle "python\Lib\site-packages"
+    $pyDir = (Join-Path $bundle "python").TrimEnd('\') + "\"
+    $results = @()
+    try {
+        foreach ($p in $UpdPkgs) {
+            $res = [ordered]@{ Name = $p.Name; Status = ""; OldVersion = ""; OldCommit = ""; Version = $p.Version; Commit = $p.Commit; Files = @() }
+            $old = Find-DistInfo $site $p.Name
+            if ($old) {
+                $res.OldVersion = $old.Name.Substring($old.Name.IndexOf('-') + 1) -replace '\.dist-info$', ''
+                $du = Join-Path $old.FullName "direct_url.json"
+                if (Test-Path -LiteralPath $du) { try { $res.OldCommit = "$((Read-Json $du).vcs_info.commit_id)" } catch { } }
+                if ($res.OldCommit -eq $p.Commit) {
+                    $res.Status = "uptodate"; $results += $res
+                    Log "$($p.Name): already up to date ($($p.Short))"
+                    continue
+                }
+                foreach ($f in @(Get-RecordFiles $old.FullName)) {
+                    if (-not $f.StartsWith($pyDir, [StringComparison]::OrdinalIgnoreCase)) { continue }
+                    if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { continue }   # e.g. a .pyc never written
+                    $rel = $f.Substring($pyDir.Length)
+                    Copy-Into $f (Join-Path $backup "packages\$($p.Name)\$rel")
+                    $res.Files += $rel
+                }
+            }
+            $res.Status = "installing"; $results += $res
+            $whl = Join-Path $Here "wheels\$($p.Wheel)"
+            Invoke-Pip $bundle @("install", "--no-deps", "--no-index", "--force-reinstall", "--no-warn-script-location", $whl) | Out-Null
+            if ($env:FARO_UPDATE_TEST_FAIL -eq $p.Name) { throw "test failure (FARO_UPDATE_TEST_FAIL)" }
+            # Where it comes from, as at an install from git by uv (read by the
+            # next update; pip wrote the path of the wheel)
+            $new = Find-DistInfo $site $p.Name
+            if ($new) {
+                $url = [ordered]@{ url = $p.Url; vcs_info = [ordered]@{ vcs = "git"; commit_id = $p.Commit; requested_revision = $p.Ref } }
+                [IO.File]::WriteAllText((Join-Path $new.FullName "direct_url.json"), ($url | ConvertTo-Json -Compress), $Utf8)
+            }
+            $res.Status = "updated"
+            $from = if ($res.OldVersion) { $res.OldVersion } else { "not installed" }
+            Log "$($p.Name): $from -> $($p.Version) ($($p.Short), $($p.Date): $($p.Subject))"
+        }
+    } catch {
+        # All packages of this update back as they were
+        $err = $_.Exception.Message
+        $back = "put back as they were"
+        foreach ($res in @($results | Where-Object { $_.Status -ne "uptodate" })) {
+            try { Restore-Package $bundle $backup $res } catch { $back = "could NOT all be put back: the old files are in $backup\packages" }
+        }
+        throw "packages: $err`nThe packages were $back."
+    }
+    return ,$results
+}
+
 # ---------------------------------------------------------------- whole update
 function Install-Git([string]$bundle) {
     $src = Join-Path $Here "git"
@@ -521,11 +615,17 @@ function Start-Update([string]$bundle) {
         "pause") -join "`r`n") + "`r`n", (New-Object Text.ASCIIEncoding))
 
     $results = @()
+    $pkgResults = @()
     $logFile = Join-Path $backup "update-log.json"
+    $writeLog = { [IO.File]::WriteAllText($logFile, ([ordered]@{ Stamp = $Stamp; Update = $Manifest.Date; Repos = $results; Packages = $pkgResults } | ConvertTo-Json -Depth 6), $Utf8) }
     try {
         foreach ($r in $Manifest.Repos) {
             $results += Update-Repo $bundle $r $backup
-            [IO.File]::WriteAllText($logFile, ([ordered]@{ Stamp = $Stamp; Update = $Manifest.Date; Repos = $results } | ConvertTo-Json -Depth 6), $Utf8)
+            & $writeLog
+        }
+        if ($UpdPkgs.Count) {
+            $pkgResults = Update-Packages $bundle $backup
+            & $writeLog
         }
     } catch {
         $msg = $_.Exception.Message
@@ -540,7 +640,8 @@ function Start-Update([string]$bundle) {
     } finally {
         [IO.File]::WriteAllText((Join-Path $backup "update.log"), $script:LogText.ToString(), $Utf8)
     }
-    if (-not @($results | Where-Object { $_.Status -eq "updated" }).Count) {
+    $pkgDone = @($pkgResults | Where-Object { $_.Status -eq "updated" })
+    if (-not @($results | Where-Object { $_.Status -eq "updated" }).Count -and -not $pkgDone.Count) {
         Remove-Item -LiteralPath $backup -Recurse -Force
         $parent = Split-Path $backup -Parent
         if (-not (Get-ChildItem -LiteralPath $parent -Force)) { Remove-Item -LiteralPath $parent -Force }
@@ -551,9 +652,23 @@ function Start-Update([string]$bundle) {
     $line ="$Stamp  update $($Manifest.Date): " + (@($results | ForEach-Object {
         if ($_.Status -eq "updated") { "$($_.Dir) $($_.OldHead.Substring(0, 7)) -> $($_.NewHead.Substring(0, 7)) (upstream $($_.Upstream.Substring(0, 7)))" }
         else { "$($_.Dir) up to date" } }) -join ", ")
+    foreach ($x in $pkgDone) { $line += ", $($x.Name) $(if ($x.OldVersion) { $x.OldVersion } else { '-' }) -> $($x.Version) ($($x.Commit.Substring(0, 7)))" }
     [IO.File]::AppendAllText((Join-Path $bundle "update-history.txt"), $line + "`r`n", $Utf8)
     Write-Summary $results $backup
-    if ($Manifest.Win7) { Test-Win7Import $bundle $backup }
+    if ($Manifest.Win7) { Test-Import (Join-Path $bundle "env\.venv\Scripts\python.exe") $backup }
+    elseif ($pkgDone.Count) {
+        Test-Import (Join-Path $bundle "python\python.exe") $backup
+        # The wheels came without their dependencies: does a new version need
+        # a newer package than the bundle has? (pip check: the requirements of
+        # all installed packages). Only a warning, like the import check.
+        $chk = Invoke-Pip $bundle @("check") -AllowFail
+        if ($chk.Code) {
+            $script:Warnings++
+            Log "WARNING: package requirements not met (pip check):"
+            foreach ($l in @("$($chk.Out)" -split "`r?`n" | Where-Object { $_ })) { Log "    $l" }
+            Log "faro may still work; if not, the bundle needs a full update. To go back: $backup\undo.bat"
+        } else { Log "OK: pip check, all package requirements met" }
+    }
     [IO.File]::WriteAllText((Join-Path $backup "update.log"), $script:LogText.ToString(), $Utf8)
     return $backup
 }
@@ -754,10 +869,22 @@ function Start-UndoUpdate([string]$backup) {
     if (-not $script:Git) { throw "git not found (bundle has no bin\git)" }
     Set-GitConfig $bundle
     $repos = @($log.Repos | Where-Object { $_.Status -eq "updated" })
+    $pkgs = @($log.Packages | Where-Object { $_ -and $_.Status -eq "updated" })
     foreach ($res in $repos) {
         $dir = Join-Path $bundle $res.Dir
         if ((Git-Value $dir @("rev-parse", "HEAD")) -ne $res.NewHead) {
             throw "$($res.Dir) changed after this update (a newer update or a commit): undo that one first"
+        }
+    }
+    if ($pkgs.Count) {
+        $procs = Get-BundleProcesses $bundle
+        if ($procs.Count) { throw "programs of this bundle are running ($(@($procs.ProcessName) -join ', ')): close them first" }
+        $site = Join-Path $bundle "python\Lib\site-packages"
+        foreach ($res in $pkgs) {
+            $d = Find-DistInfo $site $res.Name
+            $du = if ($d) { Join-Path $d.FullName "direct_url.json" } else { "" }
+            $now = if ($du -and (Test-Path -LiteralPath $du)) { "$((Read-Json $du).vcs_info.commit_id)" } else { "" }
+            if ($now -ne $res.Commit) { throw "$($res.Name) changed after this update (a newer update or a rebuild): undo that one first" }
         }
     }
     Log "Undo of the faro update $($log.Update) (applied $($log.Stamp)) in $bundle"
@@ -795,6 +922,10 @@ function Start-UndoUpdate([string]$backup) {
         }
         Log "$($res.Dir): back at $($res.OldHead.Substring(0, 7)), your changed files restored"
     }
+    foreach ($res in $pkgs) {
+        Restore-Package $bundle $backup $res
+        Log "$($res.Name): back at $(if ($res.OldVersion) { $res.OldVersion } else { 'not installed' })"
+    }
     [IO.File]::AppendAllText((Join-Path $bundle "update-history.txt"), "$undoStamp  undo of $($log.Stamp)`r`n", $Utf8)
     if (Test-Path -LiteralPath (Join-Path $backup "before-undo-$undoStamp")) {
         Log "Changes made after the update: $backup\before-undo-$undoStamp"
@@ -810,31 +941,38 @@ function Show-UpdateWindow {
     $f.Font = New-Object System.Drawing.Font("Segoe UI", 9)
     $f.MinimumSize = New-Object System.Drawing.Size(600, 420)
 
+    # Packages: one line more each (and one for their heading), the rest moves down
+    $dy = if ($UpdPkgs.Count) { 16 * ($UpdPkgs.Count + 1) } else { 0 }
+    $f.Size = New-Object System.Drawing.Size(720, (520 + $dy))
     $info = New-Object System.Windows.Forms.Label
-    $info.Location = "12,10"; $info.Size = "680,64"; $info.Anchor = "Top,Left,Right"
+    $info.Location = "12,10"; $info.Size = New-Object System.Drawing.Size(680, (64 + $dy)); $info.Anchor = "Top,Left,Right"
     $head = if ($IsFull) { "Full update: Python and all packages ($(Get-Variant $Manifest.Variant)), and:" }
             else { "This update contains:" }
     $info.Text = "$head`n" + (@($Manifest.Repos | ForEach-Object {
         "   $($_.Dir)  $($_.Short)  ($($_.Date))  $($_.Subject)" }) -join "`n")
+    if ($UpdPkgs.Count) {
+        $info.Text += "`nPackages (installed without their dependencies; the others stay):`n" + (@($UpdPkgs | ForEach-Object {
+            "   $($_.Name) $($_.Version)  $($_.Short)  ($($_.Date))  $($_.Subject)" }) -join "`n")
+    }
     $f.Controls.Add($info)
 
     $lbl = New-Object System.Windows.Forms.Label
-    $lbl.Text = "faro folder on this PC:"; $lbl.Location = "12,80"; $lbl.AutoSize = $true
+    $lbl.Text = "faro folder on this PC:"; $lbl.Location = New-Object System.Drawing.Point(12, (80 + $dy)); $lbl.AutoSize = $true
     $f.Controls.Add($lbl)
     $box = New-Object System.Windows.Forms.TextBox
-    $box.Location = "12,100"; $box.Size = "580,24"; $box.Anchor = "Top,Left,Right"
+    $box.Location = New-Object System.Drawing.Point(12, (100 + $dy)); $box.Size = "580,24"; $box.Anchor = "Top,Left,Right"
     $box.Text = if ($Bundle) { $Bundle } else { Find-Bundle }
     $f.Controls.Add($box)
     $browse = New-Object System.Windows.Forms.Button
-    $browse.Text = "Browse..."; $browse.Location = "600,99"; $browse.Size = "92,26"; $browse.Anchor = "Top,Right"
+    $browse.Text = "Browse..."; $browse.Location = New-Object System.Drawing.Point(600, (99 + $dy)); $browse.Size = "92,26"; $browse.Anchor = "Top,Right"
     $f.Controls.Add($browse)
     $status = New-Object System.Windows.Forms.Label
-    $status.Location = "12,130"; $status.Size = "680,20"; $status.Anchor = "Top,Left,Right"
+    $status.Location = New-Object System.Drawing.Point(12, (130 + $dy)); $status.Size = "680,20"; $status.Anchor = "Top,Left,Right"
     $f.Controls.Add($status)
 
     $logBox = New-Object System.Windows.Forms.TextBox
     $logBox.Multiline = $true; $logBox.ReadOnly = $true; $logBox.ScrollBars = "Both"; $logBox.WordWrap = $false
-    $logBox.Location = "12,156"; $logBox.Size = "680,270"; $logBox.Anchor = "Top,Bottom,Left,Right"
+    $logBox.Location = New-Object System.Drawing.Point(12, (156 + $dy)); $logBox.Size = "680,270"; $logBox.Anchor = "Top,Bottom,Left,Right"
     $logBox.Font = New-Object System.Drawing.Font("Consolas", 9)
     $logBox.BackColor = [System.Drawing.SystemColors]::Window
     $logBox.Text = if ($IsFull) {
@@ -851,11 +989,11 @@ function Show-UpdateWindow {
     $f.Controls.Add($logBox)
 
     $ok = New-Object System.Windows.Forms.Button
-    $ok.Text = "Update"; $ok.Location = "500,436"; $ok.Size = "92,30"; $ok.Anchor = "Bottom,Right"
+    $ok.Text = "Update"; $ok.Location = New-Object System.Drawing.Point(500, (436 + $dy)); $ok.Size = "92,30"; $ok.Anchor = "Bottom,Right"
     $close = New-Object System.Windows.Forms.Button
-    $close.Text = "Cancel"; $close.Location = "600,436"; $close.Size = "92,30"; $close.Anchor = "Bottom,Right"
+    $close.Text = "Cancel"; $close.Location = New-Object System.Drawing.Point(600, (436 + $dy)); $close.Size = "92,30"; $close.Anchor = "Bottom,Right"
     $open = New-Object System.Windows.Forms.Button
-    $open.Text = "Open backup folder"; $open.Location = "12,436"; $open.Size = "150,30"; $open.Anchor = "Bottom,Left"; $open.Visible = $false
+    $open.Text = "Open backup folder"; $open.Location = New-Object System.Drawing.Point(12, (436 + $dy)); $open.Size = "150,30"; $open.Anchor = "Bottom,Left"; $open.Visible = $false
     $f.Controls.AddRange(@($ok, $close, $open))
     $f.AcceptButton = $ok
     $f.CancelButton = $close
@@ -900,7 +1038,10 @@ function Show-UpdateWindow {
             $script:BackupDir = if ($IsFull) { Start-FullUpdate $target } else { Start-Update $target }
             Log ""
             Log "Done."
-            $status.Text = "Updated."; $status.ForeColor = [System.Drawing.Color]::DarkGreen
+            if ($script:Warnings) {
+                $status.Text = "Updated, with warnings: see WARNING below (undo.bat goes back)."
+                $status.ForeColor = [System.Drawing.Color]::DarkOrange
+            } else { $status.Text = "Updated."; $status.ForeColor = [System.Drawing.Color]::DarkGreen }
             $open.Visible = $true
         } catch {
             Log ""
@@ -924,6 +1065,7 @@ try {
     }
     $Manifest = Read-Json (Join-Path $Here "manifest.json")
     $IsFull = $Manifest.Kind -eq "full"
+    $UpdPkgs = @($Manifest.Packages | Where-Object { $_ })
     if ($Yes) {
         $target = if ($Bundle) { $Bundle } else { Find-Bundle }
         $why = Test-Bundle $target
@@ -931,7 +1073,7 @@ try {
         $procs = Get-BundleProcesses $target
         if ($procs.Count) { throw "programs of this bundle are running: $(@($procs.ProcessName) -join ', ')" }
         if ($IsFull) { [void](Start-FullUpdate $target) } else { [void](Start-Update $target) }
-        Log "Done."
+        if ($script:Warnings) { Log "Done, with warnings: see WARNING above." "Yellow" } else { Log "Done." }
     } else {
         [System.Windows.Forms.Application]::EnableVisualStyles()
         Show-UpdateWindow

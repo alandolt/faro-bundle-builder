@@ -64,8 +64,35 @@ No admin rights, no internet. The PC can be at any older version. The updater
 - changed files are copied to `update-backups\<date>\` first;
   `update-backups\<date>\undo.bat` undoes the update
 
-Python packages and models are not touched by a code update. At the end of
-every update git packs the repositories (`git gc`).
+Models are not touched by a code update, and Python packages only as below.
+At the end of every update git packs the repositories (`git gc`).
+
+### Git packages in a code update (wheels)
+
+A code update can also bring the packages the bundles install from git: the
+pertzlab build of `pymmcore-widgets` (branch `pertzlab`) and `napari-tiff`
+(alandolt fork, `main`). The menu asks which ones (default: none). Without
+questions: `-Packages pymmcore-widgets`, `-Packages "pymmcore-widgets@<branch,
+tag or commit>,napari-tiff"`, or `-Packages none`. From GitHub, each one asks
+for a branch, tag or commit. From a local bundle, the update takes the commit
+installed in that bundle. Needs uv on PATH. The clones (with their history,
+because the version number comes from the git tags) are kept in
+`cache\repos\pkg-*`.
+
+Each package becomes a wheel (a few hundred KB). On the PC the updater
+installs it into the bundle's Python with `pip install --no-deps --no-index`.
+The other packages stay as they are:
+
+- the installed version's files are copied to
+  `update-backups\<date>\packages\` first; an error, or `undo.bat`, puts that
+  version back
+- a package already at that commit is left alone
+- afterwards it checks that faro, the lab package and the packages import, and
+  runs `pip check`
+
+The dependencies are **not** updated. If a new version needs a newer package
+(e.g. a newer `pymmcore-plus`), the import check or `pip check` shows a
+warning. Then the bundle needs a full update; `undo.bat` goes back until then.
 
 ### Full update (Python, packages, code)
 

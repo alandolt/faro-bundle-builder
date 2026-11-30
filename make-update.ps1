@@ -18,6 +18,13 @@
 #     (uncommitted changes are not shipped).
 # The PC can be at any older version.
 #
+# A code update can also bring packages that the bundles install from git
+# (-Packages: pymmcore-widgets pertzlab build, napari-tiff): built here as
+# wheels, installed on the PC into the bundle's Python with pip --no-deps (the
+# other packages stay; undo.bat puts the old version back). From GitHub: a
+# branch, tag or commit each (-Packages pymmcore-widgets@<ref>); from a local
+# bundle: the commit installed in it. Needs uv on PATH.
+#
 # On the PC: double-click the .exe, check the folder (default -Target, can be
 # changed in the window), Update. Own files and changes are kept, see
 # updater\update.ps1. Undo: update-backups\<date>\undo.bat in the bundle.
@@ -36,6 +43,7 @@ param(
     [string]$FaroRef = "",                      # branch, tag or commit of faro (default main)
     [string]$LabRef = "",                       # branch, tag or commit of the lab package (default main)
     [string]$Bundle = "",                       # instead of GitHub: the commits of this local bundle
+    [string]$Packages = "",                     # code update: git packages as wheels, e.g. "pymmcore-widgets,napari-tiff@main"; "none"
     [string]$Target = "",                       # bundle folder on the PC (default C:\<lab repo>, e.g. C:\faro-aoki)
     [string]$Name = "",                         # in the file name (default: the lab, e.g. aoki)
     [string]$Out = "",                          # output folder (default: Documents)
@@ -60,6 +68,14 @@ $Labs = [ordered]@{
     aoki     = @{ Url = "https://github.com/alandolt/faro-aoki.git";    Label = "faro-aoki      Aoki lab" }
     pertzlab = @{ Url = "https://github.com/pertzlab/faro-pertzlab.git"; Label = "faro-pertzlab  Pertz lab" }
 }
+# Packages the bundles install from git (build-bundle.ps1): a code update can
+# bring them as wheels. Ref: the default branch; Module: for the import check.
+$GitPkgs = [ordered]@{
+    "pymmcore-widgets" = @{ Url = "https://github.com/pertzlab/pymmcore-widgets.git"; Ref = "pertzlab"; Module = "pymmcore_widgets"
+                            Label = "pymmcore-widgets  pertzlab build (stage map, continuous focus)" }
+    "napari-tiff"      = @{ Url = "https://github.com/alandolt/napari-tiff.git"; Ref = "main"; Module = "napari_tiff"
+                            Label = "napari-tiff       alandolt fork" }
+}
 
 # ---------------------------------------------------------------- prompts
 function Ask([string]$prompt, [string]$default) {
@@ -79,6 +95,26 @@ function AskChoice([string]$title, [string[]]$keys, [string[]]$labels, [string]$
         if ([string]::IsNullOrWhiteSpace($a)) { return $default }
         $n = 0
         if ([int]::TryParse($a, [ref]$n) -and $n -ge 1 -and $n -le $keys.Count) { return $keys[$n - 1] }
+    }
+}
+# Several choices: returns the chosen keys (none: an empty list)
+function AskMulti([string]$title, [string[]]$keys, [string[]]$labels, [string[]]$default) {
+    if ($Yes) { return ,@($default) }
+    Write-Host "`n$title"
+    for ($i = 0; $i -lt $keys.Count; $i++) {
+        $mark = if ($default -contains $keys[$i]) { "*" } else { " " }
+        Write-Host ("  {0}{1}) {2}" -f $mark, ($i + 1), $labels[$i])
+    }
+    while ($true) {
+        $a = Read-Host "Numbers, e.g. 1,2; 0 = none (Enter = *)"
+        if ([string]::IsNullOrWhiteSpace($a)) { return ,@($default) }
+        if ($a.Trim() -eq "0") { return ,@() }
+        $sel = @(); $ok = $true
+        foreach ($t in @($a -split '[,\s]+' | Where-Object { $_ })) {
+            $n = 0
+            if ([int]::TryParse($t, [ref]$n) -and $n -ge 1 -and $n -le $keys.Count) { $sel += $keys[$n - 1] } else { $ok = $false }
+        }
+        if ($ok) { return ,@($sel | Select-Object -Unique) }
     }
 }
 function Get-LabDir([string]$url) { ($url.TrimEnd('/') -split '[/:]')[-1] -replace '\.git$', '' }
@@ -217,6 +253,83 @@ if ($Source -eq "bundle") {
 Write-Host "`nCode in the update:"
 foreach ($r in $repos) { Write-Host ("  {0,-14} {1}  {2}  {3}" -f $r.Dir, $r.Short, $r.Date, $r.Subject) }
 
+# ---------------------------------------------------------------- 2b. git packages as wheels (code update)
+# -Packages "name" or "name@ref", comma separated; "none"
+$pkgRefs = [ordered]@{}
+if (-not $Full) {
+    if ($PSBoundParameters.ContainsKey("Packages")) {
+        foreach ($t in @($Packages -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -ne "none" })) {
+            $n, $ref = $t -split '@', 2
+            if (-not $GitPkgs.Contains($n)) { throw "-Packages: unknown package '$n' (known: $(@($GitPkgs.Keys) -join ', '))" }
+            $pkgRefs[$n] = $ref
+        }
+    } else {
+        $def = if ($last -and $last.Packages) { @($last.Packages | Where-Object { $GitPkgs.Contains($_) }) } else { @() }
+        $chosen = AskMulti "Packages from git, as wheels (installed on the PC with pip --no-deps; the other packages stay):" `
+            @($GitPkgs.Keys) @($GitPkgs.Values | ForEach-Object { $_.Label }) $def
+        foreach ($n in $chosen) { $pkgRefs[$n] = $null }
+    }
+}
+# A clone with the history and the tags (blob:none: file contents only of what
+# is checked out): the version of these packages comes from git (hatch-vcs,
+# setuptools_scm), so a shallow clone would give a wrong one
+function Get-PkgSource([string]$name, [string]$url, [string]$ref) {
+    $dir = "$Cache\repos\pkg-$name"
+    if (-not (Test-Path "$dir\.git")) {
+        Write-Host "Cloning $name ..."
+        git clone -q --filter=blob:none --no-checkout $url $dir; Check "git clone $name"
+    } else {
+        Write-Host "Fetching $name ..."
+        git -C $dir remote set-url origin $url
+        git -C $dir fetch -q --filter=blob:none --tags --force --prune origin "+refs/heads/*:refs/remotes/origin/*"
+        Check "git fetch $name"
+    }
+    $commit = $null
+    foreach ($c in @("refs/remotes/origin/$ref", $ref)) {
+        $commit = git -C $dir rev-parse --verify -q "$c^{commit}" 2>$null
+        if ($commit) { break }
+    }
+    if (-not $commit) { throw "$name : '$ref' not found on $url (branch, tag or commit)" }
+    git -C $dir -c advice.detachedHead=false checkout -q -f --detach $commit; Check "git checkout $name"
+    git -C $dir clean -q -f -d -x; Check "git clean $name"
+    return $commit
+}
+$pkgs = @()
+foreach ($n in @($pkgRefs.Keys)) {
+    $p = $GitPkgs[$n]
+    $ref = $pkgRefs[$n]; $branch = $ref
+    if (-not $ref) {
+        if ($Source -eq "bundle") {
+            # The commit installed in the bundle (written by uv / pip at the install from git)
+            $dist = Get-ChildItem "$Bundle\python\Lib\site-packages" -Directory -Filter "$($n -replace '-', '_')-*.dist-info" -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -match '-\d' } | Select-Object -First 1
+            $du = if ($dist) { "$($dist.FullName)\direct_url.json" } else { "" }
+            $info = if ($du -and (Test-Path $du)) { Get-Content $du -Raw | ConvertFrom-Json } else { $null }
+            if (-not $info -or -not $info.vcs_info.commit_id) { throw "$n is not installed from git in $Bundle" }
+            $ref = $info.vcs_info.commit_id
+            $branch = if ($info.vcs_info.requested_revision) { $info.vcs_info.requested_revision } else { $ref.Substring(0, 7) }
+        } else {
+            $def = if ($last -and $last.PackageRefs -and $last.PackageRefs.$n) { $last.PackageRefs.$n } else { $p.Ref }
+            $ref = Ask "$n`: branch, tag or commit" $def
+            $branch = $ref
+        }
+    }
+    $pkgRefs[$n] = $ref
+    $c = Get-PkgSource $n $p.Url $ref
+    $dir = "$Cache\repos\pkg-$n"
+    $pkgs += [ordered]@{
+        Name = $n; Module = $p.Module; Url = $p.Url; Ref = $branch; Commit = $c
+        Short = (git -C $dir rev-parse --short $c); Date = (git -C $dir log -1 --format=%cs $c)
+        Subject = (git -C $dir log -1 --format=%s $c); Version = ""; Wheel = ""; Src = $dir
+    }
+}
+if ($pkgs.Count) {
+    $uvCmd = Get-Command uv -ErrorAction SilentlyContinue
+    if (-not $uvCmd) { throw "uv not found on PATH (needed to build the wheels)" }
+    Write-Host "`nPackages in the update (wheels):"
+    foreach ($p in $pkgs) { Write-Host ("  {0,-17} {1}  {2}  {3}" -f $p.Name, $p.Short, $p.Date, $p.Subject) }
+}
+
 # ---------------------------------------------------------------- 3. target, git, output
 if (-not $Target) {
     $def = if ($sameLab -and $last.Target) { $last.Target } else { "C:\$LabDir" }
@@ -240,6 +353,10 @@ Write-Host ""
 Write-Host "Kind        : $(if ($Full) { "full (Python, packages, code; models $(if ($Models) { 'included' } else { 'left out' }))" } else { 'code' })"
 Write-Host "Code from   : $(if ($Source -eq 'bundle') { $Bundle } else { 'GitHub' })"
 foreach ($r in $repos) { Write-Host ("  {0,-14} {1}  ({2}, {3})" -f $r.Dir, $r.Short, $r.Branch, $r.Date) }
+if (-not $Full) {
+    Write-Host "Packages    : $(if ($pkgs.Count) { 'wheels, installed with pip --no-deps' } else { 'none (the PC keeps its own)' })"
+    foreach ($p in $pkgs) { Write-Host ("  {0,-16} {1}  ({2}, {3})" -f $p.Name, $p.Short, $p.Ref, $p.Date) }
+}
 Write-Host "Target      : $Target"
 Write-Host "git         : $(if ($NoGit) { 'left out' } else { 'MinGit included' })"
 Write-Host "Output      : $Out\$exeName"
@@ -252,6 +369,8 @@ if (-not $Yes) {   # the answers of the questions only
         Kind = $(if ($Full) { "full" } else { "code" }); Models = $(if ($Models) { "include" } else { "skip" })
         Source = $Source; Bundle = $Bundle; Lab = $Lab; LabUrl = $LabUrl; FaroRef = $FaroRef; LabRef = $LabRef
         Target = $Target; Git = $(if ($NoGit) { "skip" } else { "include" }); Out = $Out
+        Packages = @($pkgs | ForEach-Object { $_.Name })
+        PackageRefs = $(if ($Source -eq "github") { $pkgRefs } elseif ($last -and $last.PackageRefs) { $last.PackageRefs } else { @{} })
     } | ConvertTo-Json), $NoBom)
 }
 
@@ -278,6 +397,23 @@ try {
         $r.Pack = "pack-$sha"
         $r.Remove("Src")
         Write-Host ("Snapshot {0}: {1:N1} MB" -f $r.Dir, ((Get-Item "$snap\pack-$sha.pack").Length / 1MB))
+    }
+
+    # Git packages: a wheel each, built from the checked-out commit
+    foreach ($p in $pkgs) {
+        $tmpOut = "$stage\wheel-$($p.Name)"
+        Write-Host "Building the wheel of $($p.Name) ..."
+        & $uvCmd.Source build -q --wheel --out-dir $tmpOut $p.Src; Check "uv build $($p.Name)"
+        $whl = @(Get-ChildItem $tmpOut -Filter *.whl)
+        if ($whl.Count -ne 1) { throw "uv build $($p.Name): expected one wheel, got $($whl.Count)" }
+        $whl = $whl[0]
+        if ($whl.Name -notmatch '-none-any\.whl$') { Write-Warning "$($whl.Name) is not a pure-Python wheel: it fits only the PC's Python if built for it" }
+        New-Item -ItemType Directory -Force "$payload\wheels" | Out-Null
+        Move-Item $whl.FullName "$payload\wheels\$($whl.Name)"
+        $p.Wheel = $whl.Name
+        $p.Version = ($whl.Name -split '-')[1]
+        $p.Remove("Src")
+        Write-Host ("Wheel {0} ({1:N1} MB)" -f $whl.Name, ($whl.Length / 1MB))
     }
 
     # Updater (Windows line endings for cmd and Windows PowerShell 5.1)
@@ -317,6 +453,7 @@ try {
         Format = 1; Kind = $(if ($Full) { "full" } else { "code" }); Date = $Date; Name = $Name; Target = $Target
         LabUrl = $LabUrl; LabDir = $LabDir; Git = $gitVersion; Repos = $repos
     }
+    if ($pkgs.Count) { $manifest.Packages = @($pkgs) }
     if ($Full) {
         $manifest.BundleDir = "b"
         $manifest.Models = [bool]$Models
