@@ -34,7 +34,7 @@ param(
     [ValidateSet("", "newest", "api74", "api75")][string]$MMApi = "",
     [ValidateSet("", "cpu", "cu130")][string]$Torch = "",
     [string]$Microscope = $null,          # started by a double-click on faro-napari.bat ("" = ask)
-    [string]$FaroUrl = "https://github.com/alandolt/faro.git",
+    [string]$FaroUrl = "https://github.com/pertzlab/faro.git",
     [string]$FaroBranch = "main",
     [string]$ModelsFrom = "",             # copy models from an existing bundle's models\ folder
     # Self-extracting <bundle>.exe next to the bundle folder (needs 7-Zip on this PC):

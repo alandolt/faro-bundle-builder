@@ -1,6 +1,6 @@
 # faro-bundle-builder
 
-Builds a portable offline bundle of [faro](https://github.com/alandolt/faro) for a
+Builds a portable offline bundle of [faro](https://github.com/pertzlab/faro) for a
 microscope PC (Windows 10/11 x64): Python 3.12, faro and a lab package
 (faro-aoki, faro-pertzlab or another git URL) as editable git clones, a choice
 of napari plugins, the cellpose / convpaint models and the GUI icons. It can

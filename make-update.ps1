@@ -49,7 +49,7 @@ param(
     [string]$Out = "",                          # output folder (default: Documents)
     [switch]$NoGit,                             # without MinGit
     [string]$GitZip = "",                       # this MinGit zip instead of the newest
-    [string]$FaroUrl = "https://github.com/alandolt/faro.git",
+    [string]$FaroUrl = "https://github.com/pertzlab/faro.git",
     [switch]$Yes                                # no questions: parameters + built-in defaults
 )
 trap {
